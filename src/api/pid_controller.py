@@ -2,17 +2,19 @@ import time
 from typing import Optional, Tuple
 from collections import deque
 
+from src.config import PID_ERROR_HISTORY_SIZE
+
 
 class PIDController:
     def __init__(
         self,
-        kp: float = 10.0,      # Proportional gain
-        ki: float = 0.5,       # Integral gain  
-        kd: float = 2.0,       # Derivative gain
-        setpoint: float = 0.80, # Target CPU (80%)
-        output_limits: Tuple[float, float] = (-10, 10),  # Max replica change per iteration
-        sample_time: float = 5.0,  # Expected time between samples
-        integral_limit: float = 20.0  # Anti-windup limit for integral term
+        kp: float = 5.0,
+        ki: float = 0.2,
+        kd: float = 3.0,
+        setpoint: float = 0.80,
+        output_limits: Tuple[float, float] = (-5, 5),
+        sample_time: float = 5.0,
+        integral_limit: float = 20.0
     ):
         self.kp = kp
         self.ki = ki
@@ -27,7 +29,7 @@ class PIDController:
         self._last_time = None
         self._last_output = 0.0
         
-        self.error_history = deque(maxlen=100)
+        self.error_history = deque(maxlen=PID_ERROR_HISTORY_SIZE)
         
     def reset(self):
         self._integral = 0.0
@@ -37,73 +39,82 @@ class PIDController:
         self.error_history.clear()
         
     def update(self, current_value: float, current_replicas: int) -> int:
-        # Calculate error (negative because we want to decrease CPU by adding replicas)
         error = current_value - self.setpoint
-        
-        # Store error for analysis
         self.error_history.append(error)
-        
-        # Get current time
+
         current_time = time.time()
-        
-        # Calculate time delta
-        if self._last_time is None:
-            dt = self.sample_time
-        else:
-            dt = current_time - self._last_time
-            
-        # Proportional term
-        p_term = self.kp * error
-        
-        # Integral term with anti-windup
-        self._integral += error * dt
-        self._integral = max(-self.integral_limit, min(self.integral_limit, self._integral))
-        i_term = self.ki * self._integral
-        
-        # Derivative term
-        if self._last_error is None:
-            d_term = 0.0
-        else:
-            if dt > 0:
-                derivative = (error - self._last_error) / dt
-                d_term = self.kd * derivative
-            else:
-                d_term = 0.0
-        
+        time_delta = self._calculate_time_delta(current_time)
+
+        p_term = self._calculate_proportional_term(error)
+        i_term = self._calculate_integral_term(error, time_delta)
+        d_term = self._calculate_derivative_term(error, time_delta)
+
         output = p_term + i_term + d_term
-        output = max(self.output_limits[0], min(self.output_limits[1], output))
-        
-        # Positive error (CPU too high) -> positive output -> more replicas
-        # Negative error (CPU too low) -> negative output -> fewer replicas
-        replica_adjustment = round(output)
-        new_replicas = max(1, current_replicas + replica_adjustment)
-        
-        self._last_error = error
-        self._last_time = current_time
-        self._last_output = output
-        
+        output = self._clamp_output(output)
+
+        new_replicas = self._calculate_new_replicas(output, current_replicas)
+
+        self._update_state(error, current_time, output)
+
         return new_replicas
     
     def get_components(self) -> dict:
         if self._last_error is None:
-            return {
-                "p_term": 0.0,
-                "i_term": 0.0,
-                "d_term": 0.0,
-                "total": 0.0,
-                "error": 0.0
-            }
-        
+            return self._get_empty_components()
+
         error = self._last_error
-        p_term = self.kp * error
-        i_term = self.ki * self._integral
-        
+        p_term = self._calculate_proportional_term(error)
+        i_term = self._calculate_integral_term_current()
+
         return {
             "p_term": p_term,
             "i_term": i_term,
-            "d_term": 0.0,  # Would need to recalculate
+            "d_term": 0.0,
             "total": self._last_output,
             "error": error,
             "integral": self._integral
+        }
+
+    def _calculate_time_delta(self, current_time: float) -> float:
+        if self._last_time is None:
+            return self.sample_time
+        return current_time - self._last_time
+
+    def _calculate_proportional_term(self, error: float) -> float:
+        return self.kp * error
+
+    def _calculate_integral_term(self, error: float, time_delta: float) -> float:
+        self._integral += error * time_delta
+        self._integral = max(-self.integral_limit, min(self.integral_limit, self._integral))
+        return self.ki * self._integral
+
+    def _calculate_integral_term_current(self) -> float:
+        return self.ki * self._integral
+
+    def _calculate_derivative_term(self, error: float, time_delta: float) -> float:
+        if self._last_error is None or time_delta <= 0:
+            return 0.0
+        error_derivative = (error - self._last_error) / time_delta
+        return self.kd * error_derivative
+
+    def _clamp_output(self, output: float) -> float:
+        return max(self.output_limits[0], min(self.output_limits[1], output))
+
+    def _calculate_new_replicas(self, output: float, current_replicas: int) -> int:
+        replica_adjustment = round(output)
+        return max(1, current_replicas + replica_adjustment)
+
+    def _update_state(self, error: float, current_time: float, output: float) -> None:
+        self._last_error = error
+        self._last_time = current_time
+        self._last_output = output
+
+    def _get_empty_components(self) -> dict:
+        return {
+            "p_term": 0.0,
+            "i_term": 0.0,
+            "d_term": 0.0,
+            "total": 0.0,
+            "error": 0.0
         }
 
